@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AudioFlow · 浏览器输出测试</title>
+<style>
+body{margin:12vh auto;padding:0 24px;max-width:560px;background:#f5f7f8;color:#182936;font:17px/1.7 system-ui}
+small{letter-spacing:.08em;color:#226e69}h1{font-size:32px;line-height:1.3}
+section{padding:24px;border-radius:22px;background:white;border:1px solid #dae3e3}
+button{font:inherit;padding:9px 19px;background:#e5efef;border:0;border-radius:12px;cursor:pointer;color:inherit}
+button:first-of-type{background:#126d61;color:white}
+output{display:block;margin-bottom:20px;font-weight:600;font-variant-numeric:tabular-nums}
+p{color:#4c5f68}footer{margin-top:26px;font-size:14px;color:#4c5f68}
+</style>
+<small>AudioFlow　/　Build 3</small>
+<h1>浏览器音频输出测试</h1>
+<p>每次只测一个浏览器。依次播放、静音、暂停，每个状态保持约 6 秒。静音时计时应继续。</p>
+<section>
+<audio loop preload="metadata"></audio>
+<output>准备中</output>
+<button id="play">播放</button>
+<button id="mute">静音</button>
+<button id="pause">暂停</button>
+</section>
+<footer>本地生成 440 Hz 低电平测试音（峰值约 −42 dBFS）。只改变此页面的播放状态，不调整系统音量。刷新页面可重新开始。</footer>
+<script>
+const audio=document.querySelector('audio'), out=document.querySelector('output');
+const muteButton=document.getElementById('mute');
+const rate=24000,n=rate*60,buf=new ArrayBuffer(44+n*2),v=new DataView(buf);
+function tag(i,s){for(let j=0;j<s.length;j++)v.setUint8(i+j,s.charCodeAt(j))}
+function u32(i,x){v.setUint32(i,x,true)}
+function u16(i,x){v.setUint16(i,x,true)}
+tag(0,'RIFF');u32(4,36+2*n);tag(8,'WAVE');tag(12,'fmt ');u32(16,16);
+u16(20,1);u16(22,1);u32(24,rate);u32(28,2*rate);u16(32,2);u16(34,16);
+tag(36,'data');u32(40,2*n);
+for(let i=0;i<n;i++)v.setInt16(44+2*i,Math.round(260*Math.sin(2*Math.PI*440*i/rate)),true);
+audio.src=URL.createObjectURL(new Blob([buf],{type:'audio/wav'}));
+function refresh(){
+ out.value=(audio.paused?'已暂停':'播放中')+'　·　'+(audio.muted?'静音':'有声')+'　·　'+audio.currentTime.toFixed(1)+' 秒';
+ muteButton.textContent=audio.muted?'取消静音':'静音';
+}
+for(const e of ['playing','pause','volumechange','timeupdate'])audio.addEventListener(e,refresh);
+document.getElementById('play').onclick=()=>audio.play().catch(()=>out.value='无法播放，请检查浏览器媒体权限');
+muteButton.onclick=()=>audio.muted=!audio.muted;
+document.getElementById('pause').onclick=()=>audio.pause();
+refresh();
+</script>
+</html>
