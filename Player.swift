@@ -7,7 +7,7 @@ protocol Player: AnyObject {
     func send(_ action: Action) throws
 }
 extension Music: Player {}
-extension Cloud: Player {}
+
 
 final class Session {
     private var control = Control()
@@ -44,6 +44,32 @@ final class Lane {
     let queue: DispatchQueue
     private var session = Session()
     private var player: Player?
+    private var cloudSession: CloudSession?
+    private var cloudApp: NSRunningApplication?
+    private func pollCloud(_ output: Bool?, release: Bool, current: () -> Bool) -> String {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:cloud).first else {
+            cloudSession = nil
+            cloudApp = nil
+            return release ? "" : "未运行"
+        }
+        if cloudApp != app || cloudApp?.isTerminated == true {
+            cloudSession = CloudSession(menu:ControlsMenu(app),route:TapRoute(pid:app.processIdentifier))
+            cloudApp = app
+            nextRead = 0
+        }
+        let time = ProcessInfo.processInfo.systemUptime
+        if time < nextRead && !release && output != nil { return message }
+        do {
+            let result = try cloudSession!.update(output:output,release:release,now:time,current:current)
+            nextRead = 0
+            return result
+        } catch {
+            nextRead = time + 1
+            if let reason = error as? RouteError { return reason.rawValue }
+            if let reason = error as? CloudFailure { return reason.rawValue }
+            return "网易云控制失败"
+        }
+    }
     private var nextRead = 0.0
     private var message = ""
     private var generation = 0
@@ -58,6 +84,14 @@ final class Lane {
     }
 
     private func poll(_ output: Bool?, release: Bool, current: () -> Bool) -> String {
+        if id == cloud {
+            if release && cloudSession?.owned != true {
+                cloudSession = nil
+                cloudApp = nil
+                return ""
+            }
+            return pollCloud(output,release:release,current:current)
+        }
         if release && !session.owned { session.idle(output:nil, release:true); return "" }
         if output == nil && !release { session.lost(); return "等待输出检测" }
         let now = ProcessInfo.processInfo.systemUptime
@@ -73,7 +107,7 @@ final class Lane {
         }
         let pid = app.processIdentifier
         if player?.pid != pid {
-            player = id == apple ? Music(pid:pid) : Cloud(pid:pid)
+            player = Music(pid:pid)
             session = Session()
         }
         guard let player else { return "" }
@@ -105,7 +139,7 @@ final class Lane {
                 DispatchQueue.main.sync { self.generation == revision }
             }
             message = result
-            let active = session.owned
+            let active = cloudSession?.owned ?? session.owned
             DispatchQueue.main.async { [self] in
                 owned = active
                 busy = false
