@@ -2,7 +2,7 @@ import CoreAudio
 import Foundation
 
 enum Output {
-    static let system: Set<String> = ["com.apple.audio.coreaudiod", "com.apple.audio.SystemSoundServer",
+    static let system: Set<String> = ["systemsoundserverd", "com.apple.audio.coreaudiod", "com.apple.audio.SystemSoundServer",
         "com.apple.systemsoundserver", "com.apple.notificationcenterui", "com.apple.controlcenter",
         "com.apple.SystemUIServer", "com.apple.dock", "com.apple.finder", "com.apple.Siri"]
     static func excluded(_ id: String, selected: Set<String>) -> Bool {
@@ -18,13 +18,21 @@ enum Output {
         let running: Bool?
         let excluded: Bool
 
+        var mirrorSignal: String? = nil
         var decision: Bool? {
             if excluded || running == false { return false }
             guard pid != nil, bundle != nil else { return nil }
+            if bundle == MirrorMonitor.bundle && running == true {
+                switch mirrorSignal {
+                case "audible": return true
+                case "silent": return false
+                default: return nil
+                }
+            }
             return running
         }
         var state: String { Output.label(running) }
-        enum CodingKeys: CodingKey { case object, pid, bundle, state, excluded }
+        enum CodingKeys: CodingKey { case object, pid, bundle, state, excluded, mirrorSignal }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(object, forKey: .object)
@@ -32,6 +40,7 @@ enum Output {
             try c.encode(bundle, forKey: .bundle)
             try c.encode(state, forKey: .state)
             try c.encode(excluded, forKey: .excluded)
+            try c.encodeIfPresent(mirrorSignal,forKey:.mirrorSignal)
         }
     }
     static func label(_ value: Bool?) -> String {
@@ -48,8 +57,24 @@ enum Output {
             else if rows.isEmpty || rows.contains(where: { $0.decision == nil }) { overall = "unknown" }
             else { overall = "stopped" }
         }
+        func mirrorLevel(_ level: Bool?, starting: Bool = false) -> Sample {
+            Sample(sources.map { row in
+                guard row.bundle == MirrorMonitor.bundle, row.running == true else { return row }
+                var measured = row
+                measured.mirrorSignal = level.map { $0 ? "audible" : "silent" } ?? (starting ? "starting" : "unknown")
+                return measured
+            })
+        }
         var menuLines: [String] {
             sources.filter { $0.running != false }.map { row in
+                if let signal = row.mirrorSignal {
+                    switch signal {
+                    case "audible": return "iPhone 镜像 · 有声"
+                    case "silent": return "iPhone 镜像 · 静默或短音"
+                    case "starting": return "iPhone 镜像 · 检测中"
+                    default: return "iPhone 镜像 · 电平未知，请检查系统音频权限"
+                    }
+                }
                 let state = row.running == nil ? "未知" : row.excluded ? "已排除" : "输出"
                 let id = row.bundle ?? "来源未知"
                 return "\(state) · \(id) · PID \(row.pid.map(String.init) ?? "?")"

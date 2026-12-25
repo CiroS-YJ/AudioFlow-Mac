@@ -55,15 +55,17 @@ if CommandLine.arguments.dropFirst().first == "--observe" {
         exit(64)
     }
     let selected = Set(UserDefaults.standard.stringArray(forKey: "players") ?? [])
+    let mirror = MirrorMonitor()
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .millisecondsSince1970
     let end = ProcessInfo.processInfo.systemUptime + Double(seconds)
     repeat {
-        var line = try encoder.encode(Output.sample(selected))
+        var line = try encoder.encode(mirror.apply(Output.sample(selected)))
         line.append(10)
         try FileHandle.standardOutput.write(contentsOf: line)
         Thread.sleep(forTimeInterval: 0.2)
     } while ProcessInfo.processInfo.systemUptime < end
+    mirror.stop()
     exit(0)
 }
 
@@ -97,9 +99,11 @@ final class Menu: NSObject, NSApplicationDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) {
         generation += 1
+        queue.sync { mirror.stop() }
         audioQueue.sync { adaptive.stop() }
     }
     var observing = false
+    let mirror = MirrorMonitor()
     let lanes = [Lane(apple), Lane(cloud)]
     let queue = DispatchQueue(label: "AudioFlow.output")
     var owned: Bool { lanes.contains { $0.owned } }
@@ -164,8 +168,15 @@ final class Menu: NSObject, NSApplicationDelegate {
         timer?.invalidate()
         guard !busy else { return }
         busy = true
-        queue.async { [selected, enabled, observing] in
-            let sample = observing || (enabled && !selected.isEmpty) ? Output.sample(selected) : nil
+        queue.async { [selected, enabled, observing, mirror] in
+            let sample: Output.Sample?
+            if observing || (enabled && !selected.isEmpty) {
+                sample = mirror.apply(Output.sample(selected))
+            } else {
+                mirror.stop()
+                sample = nil
+            }
+            let monitoring = mirror.monitoring
             let message = sample.map { sample in
                 (observing ? "仅观察 · " : "") + (sample.running == nil ? "输出未知，暂缓控制" :
                     sample.running == true ? "检测到其他应用输出" : "无其他应用输出")
@@ -197,7 +208,7 @@ final class Menu: NSObject, NSApplicationDelegate {
                     }
                 }
                 guard observing || enabled || self.owned || self.lanes.contains(where: { $0.busy }) else { return }
-                let delay = self.owned ? 0.05 : 0.2
+                let delay = self.owned || monitoring ? 0.05 : 0.2
                 let timer = Timer(timeInterval: delay, target: self, selector: #selector(self.refresh), userInfo:nil, repeats:false)
                 self.timer = timer
                 RunLoop.main.add(timer, forMode:.common)

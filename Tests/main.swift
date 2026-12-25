@@ -354,3 +354,122 @@ func safariSwitches() {
     print("PASS: Safari sole emitter, background, overlap, quick switches, pause/seek, fullscreen, reverse")
 }
 safariSwitches()
+
+// macOS reports the bare daemon name for /usr/sbin/systemsoundserverd.
+func activeSource(_ name: String) -> Output.Source {
+    Output.Source(object:90,pid:90,bundle:name,running:true,
+                  excluded:Output.excluded(name,selected:selected))
+}
+let alert = activeSource("systemsoundserverd")
+precondition(alert.excluded && alert.decision == false)
+precondition(Output.Sample([alert,music]).running == false)
+precondition(Output.Sample([alert,unknown]).running == nil)
+for id in ["systemsoundserverd.other","com.openai.sky.app","com.openai.sky.CUAService",
+           "com.apple.WebKit.GPU","com.google.Chrome.helper","com.colliderli.iina"] {
+    let ordinary = activeSource(id)
+    precondition(!ordinary.excluded && Output.Sample([alert,ordinary]).running == true)
+}
+let notifyOnly = Fake()
+for t in [0.0,0.95,1.0,3.1,5.2] {
+    notifyOnly.step(t,Output.Sample(t <= 0.95 ? [alert,music] : [music]).running)
+}
+precondition(notifyOnly.events.isEmpty && !notifyOnly.control.owned)
+let duringWait = Fake()
+duringWait.silence()
+duringWait.step(3,false)
+duringWait.step(5.8,Output.Sample([alert,music]).running)
+duringWait.step(6,Output.Sample([alert,music]).running)
+precondition(duringWait.value.state == .playing)
+let shortMedia = Fake()
+shortMedia.step(0,Output.Sample([activeSource("com.openai.sky.app")]).running)
+shortMedia.step(0.1,false)
+precondition(shortMedia.control.owned && shortMedia.value.volume < 80)
+print("PASS: bare alert daemon excluded, quiet deadline preserved, short sources and concurrent media still trigger")
+
+func checkMirror(_ rate: Int) {
+    var gate = MirrorGate(rate:rate)
+    func feed(_ ms: Int, _ level: Float) -> Bool? {
+        for _ in 0..<(rate * ms / 1000) { gate.add(level) }
+        return gate.decision()
+    }
+    precondition(gate.decision() == nil)
+    precondition(feed(500,0) == false && feed(500,0.000001) == false)
+    precondition(feed(290,0.001) == false)
+    precondition(feed(200,0) == false)
+    precondition(feed(290,0.001) == false && feed(10,0.001) == true)
+    precondition(feed(2900,0) == false && feed(10,0.001) == true)
+    precondition(feed(3000,0) == false && feed(100,0.001) == false)
+    precondition(feed(200,0.001) == true)
+    precondition(feed(300,0) == false)
+    for _ in 0..<(rate/100) { gate.add(0.01) }
+    precondition(feed(100,0) == true && gate.decision() == false)
+    print("PASS: mirror silence, short bursts, 300 ms onset, retrigger, 3s rearm at",rate)
+}
+checkMirror(44100)
+checkMirror(48000)
+let mirrorRow = activeSource(MirrorMonitor.bundle)
+let mirrorOnly = Output.Sample([mirrorRow,music,alert])
+precondition(mirrorOnly.running == nil && mirrorOnly.mirrorLevel(nil).running == nil)
+precondition(mirrorOnly.mirrorLevel(false).running == false)
+precondition(mirrorOnly.mirrorLevel(true).running == true)
+precondition(Output.Sample([mirrorRow,web]).mirrorLevel(nil).running == true)
+precondition(Output.Sample([mirrorRow,web]).mirrorLevel(false).running == true)
+precondition(Output.Sample([mirrorRow,unknown]).mirrorLevel(false).running == nil)
+let mirrored = Fake()
+mirrored.step(0,mirrorOnly.mirrorLevel(false).running)
+precondition(!mirrored.control.owned)
+mirrored.step(0.3,true); mirrored.step(2.3+0.001,true)
+mirrored.step(3,false); mirrored.step(5.9,true); mirrored.step(6,false)
+mirrored.step(8.95,nil); mirrored.step(9,Output.Sample([music]).running)
+mirrored.step(11.99,false)
+precondition(mirrored.value.state == .paused)
+mirrored.step(12,false); mirrored.step(14,false)
+precondition(mirrored.value.state == .playing && mirrored.value.volume == 80)
+print("PASS: mirror unknown, parallel video, disconnect, interrupted quiet and 3+2s recovery")
+
+func checkMirrorGaps(_ rate: Int) {
+    var gate = MirrorGate(rate:rate)
+    let player = Fake()
+    func window(_ sound: Bool) {
+        for _ in 0..<(rate/100) { gate.add(sound ? 0.01 : 0) }
+    }
+    // Reproduce the review trace: nine 10 ms sounds, polling every 50 ms.
+    for i in 0..<580 {
+        window(i <= 32 && i % 4 == 0)
+        if i % 5 == 4 {
+            let signal = mirrorOnly.mirrorLevel(gate.decision()).running
+            precondition(signal == false)
+            player.step(Double(i+1)/100,signal)
+        }
+    }
+    precondition(player.events.isEmpty && !player.control.owned)
+    // 30 ms gaps preserve progress but do not add to it. 40 ms resets progress.
+    for _ in 0..<29 {
+        window(true)
+        for _ in 0..<3 { window(false) }
+        precondition(gate.decision() == false)
+    }
+    window(false); window(true)
+    precondition(gate.decision() == false)
+    for _ in 0..<28 { window(false); window(true) }
+    precondition(gate.decision() == false)
+    window(true)
+    precondition(gate.decision() == true)
+    player.step(11,true); player.step(13,true)
+    precondition(player.value.state == .paused)
+    for i in 1...299 {
+        window(false)
+        player.step(13+Double(i)/100,gate.decision())
+    }
+    window(true); player.step(16,gate.decision())
+    for i in 1...501 {
+        window(false)
+        player.step(16.01+Double(i-1)/100,gate.decision())
+        if i <= 300 { precondition(player.value.state == .paused) }
+        if i == 301 { precondition(player.value.state == .playing && player.value.volume == 0) }
+    }
+    precondition(player.value.volume == 80 && !player.control.owned)
+    print("PASS: mirror 90 ms sparse input, gap tolerance/reset, 2.99s reentry and 3+2 recovery",rate)
+}
+checkMirrorGaps(44100)
+checkMirrorGaps(48000)

@@ -37,7 +37,7 @@ clang -target "$target" -std=c11 -O2 -Wall -Werror -c Fade.c -o "$run/tmp/Fade.o
 clang -target "$target" -std=c11 -O2 -Wall -Werror -c Meter.c -o "$run/tmp/Meter.o"
 clang -target "$target" -std=c11 -Wall -Werror Tests/render.c "$run/tmp/Fade.o" "$run/tmp/Meter.o" -o "$run/tmp/render"
 "$run/tmp/render"
-swiftc -enable-bare-slash-regex "$run/tmp/Meter.o" -warnings-as-errors -target "$target" -import-objc-header Fade.h "$run/tmp/Fade.o" Control.swift Output.swift Player.swift Music.swift Cloud.swift Route.swift Content.swift Adaptive.swift Tests/main.swift -o "$run/tmp/test"
+swiftc -enable-bare-slash-regex "$run/tmp/Meter.o" -warnings-as-errors -target "$target" -import-objc-header Fade.h "$run/tmp/Fade.o" Control.swift Mirror.swift Output.swift Player.swift Music.swift Cloud.swift Route.swift Content.swift Adaptive.swift Tests/main.swift -o "$run/tmp/test"
 "$run/tmp/test"
 mkdir -p "${out:h}"
 mkdir "$out"
@@ -57,7 +57,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>SourceCommit</key><string>$commit</string>
 <key>LSMinimumSystemVersion</key><string>14.4</string>
 <key>LSUIElement</key><true/>
-<key>NSAudioCaptureUsageDescription</key><string>启用自适应响度或网易云音乐渐变时实时处理对应进程的音频，不存储、不上传。</string>
+<key>NSAudioCaptureUsageDescription</key><string>仅实时判断 iPhone 镜像有无声音，或处理自适应响度和网易云音乐渐变，不存储、不上传。</string>
 <key>NSAppleEventsUsageDescription</key><string>读取音乐的曲目标识、音量和播放状态，在其他应用输出时渐隐暂停，并在结束后恢复。</string>
 </dict></plist>
 PLIST
