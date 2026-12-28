@@ -473,3 +473,116 @@ func checkMirrorGaps(_ rate: Int) {
 }
 checkMirrorGaps(44100)
 checkMirrorGaps(48000)
+
+import ServiceManagement
+
+func checkLoginItem() {
+    var state = SMAppService.Status.notRegistered
+    var next = SMAppService.Status.enabled
+    var writes = [Bool]()
+    var fail = false
+    func apply(_ on: Bool) throws {
+        writes.append(on)
+        if fail { throw NSError(domain: "test", code: 1) }
+        state = next
+    }
+    let login = LoginItem(status: { state }, register: { try apply(true) },
+                          unregister: { try apply(false) }, openSettings: { fatalError() })
+    precondition(!login.enabled && writes.isEmpty)
+    precondition(login.toggle() == .done && login.enabled)
+    fail = true
+    guard case .failed = login.toggle(), login.enabled else { fatalError() }
+    fail = false
+    next = .notRegistered
+    precondition(login.toggle() == .done && !login.enabled)
+    guard case .failed = login.toggle(), !login.enabled else { fatalError() }
+    next = .requiresApproval
+    precondition(login.toggle() == .approval && !login.enabled)
+    precondition(login.toggle() == .approval && !login.enabled)
+    state = .enabled
+    precondition(login.enabled && login.enable() == .done)
+    state = .notFound
+    next = .enabled
+    precondition(login.enable() == .done && login.enabled)
+    precondition(login.enable() == .done)
+    precondition(writes == [true, false, false, true, true, true])
+    print("PASS: login item readback, toggle, failure and approval without re-registration")
+}
+checkLoginItem()
+
+// These checks use no Apple Events. The fake applies a command before
+// simulating loss of its readback; the next poll is the only evidence.
+extension Fake {
+    func loseReply(_ action: Action, at time: Double, output: Bool, applied: Bool = true) {
+        do {
+            try control.tick(value, output: output, time: time) { request in
+                precondition(request == action)
+                events.append(request)
+                if applied {
+                    switch request {
+                    case .volume(let n): value.volume = n
+                    case .play: value.state = .playing
+                    case .pause: value.state = .paused
+                    }
+                }
+                throw MusicConfirmation.pending
+            }
+            preconditionFailure()
+        } catch MusicConfirmation.pending {} catch { preconditionFailure() }
+    }
+}
+for duration in [2.6, 63.0] {
+    let f = Fake()
+    f.value.volume = 33
+    f.step(0); f.step(1)
+    f.loseReply(.volume(0),at:1.94,output:true)
+    precondition(f.value.state == .playing && f.value.volume == 0)
+    f.loseReply(.pause,at:2.04,output:true)
+    f.step(2.2); f.step(duration,false); f.step(duration+2.99,false)
+    precondition(f.value.state == .paused)
+    f.loseReply(.play,at:duration+3,output:false)
+    f.step(duration+3.1,false); f.step(duration+4.1,false)
+    precondition((16...17).contains(f.value.volume))
+    f.step(duration+5.2,false)
+    precondition(f.events.filter { $0 == .play }.count == 1 && f.events.filter { $0 == .pause }.count == 1)
+    precondition(f.value.volume == 33 && !f.control.owned)
+}
+let manualPause = Fake()
+manualPause.step(0); manualPause.step(1); manualPause.value.state = .paused
+manualPause.step(1.1); manualPause.step(2,false); manualPause.step(7,false)
+precondition(manualPause.events == [.volume(40),.volume(80)] && manualPause.value.state == .paused)
+let missedPlay = Fake()
+missedPlay.silence(); missedPlay.step(3,false)
+missedPlay.loseReply(.play,at:6,output:false,applied:false)
+missedPlay.step(6.1,false); missedPlay.step(10,false)
+precondition(missedPlay.value.volume == 80 && missedPlay.value.state == .paused &&
+             missedPlay.events.filter { $0 == .play }.count == 1)
+for mode in 0...4 {
+    let f = Fake()
+    f.step(0); f.loseReply(.volume(0),at:2,output:true)
+    switch mode {
+    case 0: f.value.volume = 18
+    case 1: f.value = Snapshot(pid:5,track:"b",volume:0,state:.playing)
+    case 2: f.value = Snapshot(pid:6,track:"a",volume:0,state:.playing)
+    case 3: f.value.state = .paused
+    default: break
+    }
+    f.step(5.2,false); f.step(8.2,false); f.step(10.3,false)
+    precondition(!f.control.owned && !f.events.contains(.play))
+    if mode < 3 { precondition(f.events == [.volume(0)]) }
+    else { precondition(f.value.volume == 80) }
+}
+print("PASS: Music write reconciliation, silent playback, external pause, no duplicate play, PID/track/volume takeover")
+let latePause = Fake()
+latePause.step(0); latePause.step(1.99)
+latePause.loseReply(.pause,at:2,output:true)
+latePause.step(4,false); latePause.step(8,false)
+precondition(latePause.value.volume == 80 && latePause.value.state == .paused &&
+             !latePause.events.contains(.play))
+for level in [0,1,2,33,100] {
+    let f = Fake()
+    f.value.volume = level
+    f.step(0); f.step(1.94); f.step(2); f.step(3,false); f.step(6,false); f.step(8,false)
+    precondition(f.value.volume == level && f.value.state == .playing && !f.control.owned)
+}
+print("PASS: ambiguous late pause not claimed, exact volume endpoints including 0 and 1")

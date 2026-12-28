@@ -45,15 +45,24 @@ final class Music {
     }
     func send(_ action: Action) throws {
         guard var expected = last, try fetch() == expected else { throw CloudFailure.changed }
+        let before = expected
         switch action {
         case .volume(let v): expected.volume = v; _ = try request("core","setd",object: property("pVol"),data: Event(int32: Int32(v)))
         case .pause: expected.state = .paused; _ = try request("hook","Paus")
         case .play: expected.state = .playing; _ = try request("hook","Play")
         }
         for _ in 0..<6 {
-            if try fetch() == expected { last = expected; return }
+            if let observed = try? fetch() {
+                if observed == expected { last = expected; return }
+                if case .volume = action, observed.state == .paused,
+                   before.state == .playing, observed.volume == expected.volume,
+                   observed.pid == before.pid, observed.track == before.track {
+                    throw MusicConfirmation.pending
+                }
+                guard observed == before else { throw CloudFailure.changed }
+            }
             Thread.sleep(forTimeInterval:0.02)
         }
-        throw CloudFailure.write
+        throw MusicConfirmation.pending
     }
 }

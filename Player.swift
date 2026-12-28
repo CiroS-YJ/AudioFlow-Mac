@@ -25,6 +25,8 @@ final class Session {
             if release { return "" }
             if control.owned { return snapshot.state == .paused ? "已自动暂停" : "正在调节音量" }
             return snapshot.state == .playing ? "播放中" : "未播放"
+        } catch MusicConfirmation.pending {
+            throw MusicConfirmation.pending
         } catch {
             control.lost()
             throw error
@@ -116,6 +118,9 @@ final class Lane {
                 now:{ ProcessInfo.processInfo.systemUptime }, current:current)
             nextRead = session.owned ? 0 : now + 0.4
             return result
+        } catch MusicConfirmation.pending {
+            nextRead = 0
+            return "命令已发送，正在核对播放状态"
         } catch {
             session.lost()
             nextRead = ProcessInfo.processInfo.systemUptime + 1

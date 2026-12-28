@@ -1,4 +1,37 @@
 import AppKit
+import ServiceManagement
+
+// Handle explicit maintenance commands before creating the status item or audio queues.
+if let command = CommandLine.arguments.dropFirst().first,
+   command == "--login-status" || command == "--login-enable" {
+    let app = Bundle.main.bundleURL
+    guard CommandLine.arguments.count == 2,
+          app.path == "/Applications/AudioFlow.app",
+          app.resolvingSymlinksInPath().path == app.path,
+          Bundle.main.executableURL?.path == app.path + "/Contents/MacOS/AudioFlow" else {
+        print("AudioFlow must be installed in /Applications")
+        exit(64)
+    }
+    let login = LoginItem.main
+    if command == "--login-enable" {
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        check.arguments = ["--verify", "--deep", "--strict", app.path]
+        try check.run()
+        check.waitUntilExit()
+        guard check.terminationStatus == 0 else { exit(65) }
+        if case .failed(let reason) = login.enable() { print(reason) }
+    }
+    let status = login.status()
+    switch status {
+    case .enabled: print("enabled", app.path)
+    case .requiresApproval: print("requiresApproval", app.path)
+    case .notRegistered: print("notRegistered", app.path)
+    case .notFound: print("notFound", app.path)
+    @unknown default: print("unknown", app.path)
+    }
+    exit(command == "--login-enable" && status != .enabled ? 1 : 0)
+}
 
 // Manual non-UI check. Never mutes a source or forwards a captured sample.
 if CommandLine.arguments.dropFirst().first == "--check-route" {
@@ -48,6 +81,31 @@ if CommandLine.arguments.dropFirst().first == "--diagnose-cloud" {
 }
 
 // Exit before creating NSApplication, a worker, or any music controller.
+// Local output flags only. No taps, Apple Events, identifiers or call metadata.
+if CommandLine.arguments.dropFirst().first == "--observe-call" {
+    guard CommandLine.arguments.count == 3, let seconds = Int(CommandLine.arguments[2]),
+          (1...600).contains(seconds) else { exit(64) }
+    let start = ProcessInfo.processInfo.systemUptime
+    var last = ""
+    repeat {
+        let sample = Output.sample([apple, cloud])
+        func flag(_ bundle: String) -> String {
+            let rows = sample.sources.filter { $0.bundle == bundle }
+            if rows.isEmpty { return sample.sources.isEmpty ? "unknown" : "absent" }
+            if rows.contains(where: { $0.running == true }) { return "running" }
+            return rows.contains(where: { $0.running == nil }) ? "unknown" : "stopped"
+        }
+        let line = "ringOutput=\(flag("com.apple.InCallService")) conferenceOutput=\(flag("com.apple.avconferenced")) musicOutput=\(flag(apple))"
+        if line != last {
+            let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            try FileHandle.standardOutput.write(contentsOf: Data("\(ms)ms \(line)\n".utf8))
+            last = line
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+    } while ProcessInfo.processInfo.systemUptime - start < Double(seconds)
+    exit(0)
+}
+
 if CommandLine.arguments.dropFirst().first == "--observe" {
     guard CommandLine.arguments.count == 3, let seconds = Int(CommandLine.arguments[2]),
           (1...300).contains(seconds) else {
@@ -69,7 +127,42 @@ if CommandLine.arguments.dropFirst().first == "--observe" {
     exit(0)
 }
 
-final class Menu: NSObject, NSApplicationDelegate {
+final class Menu: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let loginRow = NSMenuItem()
+    let login = LoginItem.main
+
+    // AudioFlow has only a status menu. Never present it automatically at login.
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+    func application(_ app: NSApplication, shouldRestoreApplicationState coder: NSCoder) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        item.button?.performClick(nil)
+        return false
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        loginRow.state = login.enabled ? .on : .off
+    }
+
+    @objc func toggleLogin() {
+        let result = login.toggle()
+        loginRow.state = login.enabled ? .on : .off
+        let alert = NSAlert()
+        switch result {
+        case .done: return
+        case .approval:
+            alert.messageText = "请在系统设置的登录项中允许 AudioFlow 开机自动启动"
+            alert.addButton(withTitle: "打开登录项设置")
+            alert.addButton(withTitle: "取消")
+            if alert.runModal() == .alertFirstButtonReturn { login.openSettings() }
+        case .failed(let reason):
+            alert.messageText = "无法更改开机自动启动"
+            alert.informativeText = reason
+            alert.runModal()
+        }
+        loginRow.state = login.enabled ? .on : .off
+    }
+
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let status = NSMenuItem(), toggle = NSMenuItem()
     let observe = NSMenuItem(), sources = NSMenuItem()
@@ -143,6 +236,8 @@ final class Menu: NSObject, NSApplicationDelegate {
             lane.row.isHidden = true
         }
         menu.addItem(.separator())
+        menu.delegate = self
+        add(loginRow, "开机自动启动", #selector(toggleLogin))
         add(NSMenuItem(),"退出 AudioFlow",#selector(quit))
         refresh()
     }

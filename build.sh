@@ -37,7 +37,7 @@ clang -target "$target" -std=c11 -O2 -Wall -Werror -c Fade.c -o "$run/tmp/Fade.o
 clang -target "$target" -std=c11 -O2 -Wall -Werror -c Meter.c -o "$run/tmp/Meter.o"
 clang -target "$target" -std=c11 -Wall -Werror Tests/render.c "$run/tmp/Fade.o" "$run/tmp/Meter.o" -o "$run/tmp/render"
 "$run/tmp/render"
-swiftc -enable-bare-slash-regex "$run/tmp/Meter.o" -warnings-as-errors -target "$target" -import-objc-header Fade.h "$run/tmp/Fade.o" Control.swift Mirror.swift Output.swift Player.swift Music.swift Cloud.swift Route.swift Content.swift Adaptive.swift Tests/main.swift -o "$run/tmp/test"
+swiftc -enable-bare-slash-regex "$run/tmp/Meter.o" -warnings-as-errors -target "$target" -import-objc-header Fade.h "$run/tmp/Fade.o" Control.swift Mirror.swift Output.swift Player.swift Music.swift Cloud.swift Route.swift Content.swift Adaptive.swift LoginItem.swift Tests/main.swift -o "$run/tmp/test"
 "$run/tmp/test"
 mkdir -p "${out:h}"
 mkdir "$out"
