@@ -171,27 +171,41 @@ final class Menu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let adaptive = Adaptive()
     var generation = 0
 
-    func setAdaptive(_ on: Bool) {
+    var processing = Processing()
+    var enabled: Bool { processing.pause }
+    var pendingPoll: DispatchWorkItem?
+
+    func applyProcessing() {
+        toggle.state = enabled ? .on : .off
+        let on = processing.loudness
+        guard on != (adaptiveToggle.state == .on) else { return }
+        pendingPoll?.cancel()
+        pendingPoll = nil
         generation += 1
         adaptiveToggle.state = on ? .on : .off
         adaptiveStatus.isHidden = !on
         adaptiveStatus.title = "等待播放"
         audioQueue.async { self.adaptive.stop() }
-        if on { pollAdaptive(generation) }
+        pollAdaptive(generation)
     }
     func pollAdaptive(_ ticket: Int) {
         guard generation == ticket else { return }
-        audioQueue.async {
-            let text = self.adaptive.tick(Output.sample([apple,cloud]).sources)
-            DispatchQueue.main.async {
-                guard ticket == self.generation else { return }
-                self.adaptiveStatus.title = text
-                DispatchQueue.main.asyncAfter(deadline:.now()+0.2) { self.pollAdaptive(ticket) }
+        processing.poll {
+            let work = DispatchWorkItem {
+                let text = self.adaptive.tick(Output.sample([apple,cloud]).sources)
+                DispatchQueue.main.async {
+                    guard ticket == self.generation else { return }
+                    self.adaptiveStatus.title = text
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.2) { self.pollAdaptive(ticket) }
+                }
             }
+            pendingPoll = work
+            audioQueue.async(execute: work)
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
         generation += 1
+        pendingPoll?.cancel()
         queue.sync { mirror.stop() }
         audioQueue.sync { adaptive.stop() }
     }
@@ -202,7 +216,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var owned: Bool { lanes.contains { $0.owned } }
     var releasing = false
     var selected = Set(UserDefaults.standard.stringArray(forKey: "players") ?? [])
-    var enabled = false, busy = false, quitting = false
+    var busy = false, quitting = false
     var timer: Timer?
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -239,24 +253,26 @@ final class Menu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         add(loginRow, "开机自动启动", #selector(toggleLogin))
         add(NSMenuItem(),"退出 AudioFlow",#selector(quit))
+        applyProcessing()
         refresh()
     }
     @objc func change(_ row: NSMenuItem) {
         forceQuit = false
-        row.state = row.state == .on ? .off : .on
+        let on = row.state != .on
         if let id = row.representedObject as? String {
-            if row.state == .on { selected.insert(id) } else { selected.remove(id) }
+            row.state = on ? .on : .off
+            if on { selected.insert(id) } else { selected.remove(id) }
             UserDefaults.standard.set(Array(selected), forKey:"players")
-        } else if row === adaptiveToggle {
-            if row.state == .on { observing = false; observe.state = .off }
-            setAdaptive(row.state == .on)
         } else if row === observe {
-            observing.toggle()
-            if observing { enabled = false; toggle.state = .off; setAdaptive(false) }
+            observing = on
+            if observing { processing.suspend() }
         } else {
-            enabled.toggle()
-            if enabled { observing = false; observe.state = .off }
+            if row === adaptiveToggle { processing.chooseLoudness(on) }
+            else if row === toggle { processing.choosePause(on) }
+            if on { observing = false }
         }
+        observe.state = observing ? .on : .off
+        applyProcessing()
         refresh()
     }
     @objc func refresh() {
@@ -298,7 +314,7 @@ final class Menu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 for lane in self.lanes {
-                    lane.step(enabled:enabled && selected.contains(lane.id),output:sample?.running) {
+                    lane.step(enabled:self.processing.controls(lane.id, selected: selected),output:sample?.running) {
                         if self.quitting { self.finishQuit() }
                     }
                 }
@@ -330,14 +346,14 @@ final class Menu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var forceQuit = false
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        setAdaptive(false)
+        let wasEnabled = enabled
+        processing.suspend()
+        applyProcessing()
         if forceQuit && !busy { return .terminateNow }
-        if !enabled && !busy && !owned && !lanes.contains(where: { $0.busy }) { return .terminateNow }
+        if !wasEnabled && !busy && !owned && !lanes.contains(where: { $0.busy }) { return .terminateNow }
         observing = false
         observe.state = .off
         quitting = true
-        enabled = false
-        toggle.state = .off
         refresh()
         return .terminateLater
     }

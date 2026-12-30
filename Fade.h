@@ -22,3 +22,8 @@ int AFMeterDB10(AFMeter *meter);
 void AFUseMeter(AFFade *fade, AFMeter *meter);
 void AFMeterRender(AFMeter *m, const float *l, const float *r, unsigned src,
                    float *a, float *b, unsigned dst, unsigned n);
+
+// PlaybackPhase raw values. Only the render thread mutates measurement history.
+enum { AF_NORMAL, AF_PROGRAM, AF_AD, AF_FALLBACK, AF_HOLD, AF_BYPASS };
+void AFMeterPhase(AFMeter *meter, int phase);
+bool AFMeterFixed(AFMeter *meter);

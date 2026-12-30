@@ -9,14 +9,26 @@ typedef struct {
     double b0,b1,b2,a1,a2,z1[2],z2[2];
 } Section;
 
+// Keep the original short measurement for ordinary non-YouTube sources.
+// A separate bank preserves the program through mid-rolls.
+typedef struct {
+    unsigned frames, elapsed, count;
+    double energy, peak;
+    double levels[90], peaks[90];
+    double db;
+    bool adjusted, fixed;
+    Section shelf, highpass;
+} Segment;
+
 struct AFMeter {
     atomic_uint refs, reset;
-    atomic_int published;
-    unsigned generation, frames, length, count, ramp;
-    double energy, peak, levels[15], gain, step, target;
-    Section shelf, highpass;
+    atomic_int published, phase;
+    atomic_bool fixed;
+    unsigned generation, length, ramp;
+    int current, last;
+    double rate, gain, step, target;
+    Segment banks[4];
 };
-
 static Section section(double rate, bool shelf) {
     const double k = tan(3.141592653589793 * (shelf ? 1681.974450955533 : 38.13547087602444) / rate);
     const double q = shelf ? 0.7071752369554196 : 0.5003270373238773;
@@ -39,8 +51,10 @@ AFMeter *AFMeterCreate(double rate) {
     atomic_init(&m->reset,0);
     atomic_init(&m->published,AF_MEASURING);
     m->length = (unsigned)llround(rate * 0.4);
-    m->shelf = section(rate,true);
-    m->highpass = section(rate,false);
+    m->rate = rate;
+    m->current = m->last = -1;
+    atomic_init(&m->phase,AF_NORMAL);
+    atomic_init(&m->fixed,false);
     m->gain = m->target = 1;
     return m;
 }
@@ -56,23 +70,105 @@ static inline double filter(Section *s, unsigned c, double x) {
     return y;
 }
 
-static void lockGain(AFMeter *m) {
-    // Insertion-sorted energies. A 10 LU difference is a tenfold power ratio.
-    double sum = 0;
-    unsigned kept = 0;
-    for (unsigned i=0; i<15; ++i) {
-        if (m->levels[i] >= m->levels[11]*0.1) {
-            sum += m->levels[i];
-            ++kept;
+void AFMeterPhase(AFMeter *m, int phase) {
+    if (phase >= AF_NORMAL && phase <= AF_BYPASS) atomic_store(&m->phase,phase);
+}
+bool AFMeterFixed(AFMeter *m) { return atomic_load(&m->fixed); }
+
+static void apply(AFMeter *m, Segment *s) {
+    const double db = s && s->adjusted ? s->db : 0;
+    const double target = pow(10,db/20);
+    if (target != m->target) {
+        m->target = target;
+        m->ramp = m->length;
+        m->step = (target-m->gain)/m->ramp;
+    }
+    atomic_store(&m->published,s && s->adjusted ? (int)lround(db*10) : AF_MEASURING);
+    atomic_store(&m->fixed,s && s->fixed);
+}
+
+static double estimate(Segment *s, unsigned start) {
+    double sorted[90], peak = 0, sum = 0;
+    unsigned n = 0, kept = 0;
+    for (unsigned i=start;i<s->count;i++) {
+        unsigned j = n++;
+        const double e = s->levels[i];
+        while (j && sorted[j-1] > e) {
+            sorted[j] = sorted[j-1];
+            j--;
+        }
+        sorted[j] = e;
+        peak = fmax(peak,s->peaks[i]);
+    }
+    for (unsigned i=0;i<n;i++) {
+        if (sorted[i] >= sorted[n*3/4]*0.1) {
+            sum += sorted[i];
+            kept++;
         }
     }
     const double lufs = -0.691 + 10*log10(sum/kept);
-    const double ceiling = -1 - 20*log10(m->peak);
-    const double db = fmax(-24,fmin(6,fmin(-19-lufs,ceiling)));
-    m->target = pow(10,db/20);
-    m->ramp = m->length;
-    m->step = (m->target-m->gain)/m->ramp;
-    atomic_store(&m->published,(int)lround(db*10));
+    return fmax(-24,fmin(6,fmin(-19-lufs,-1-20*log10(peak))));
+}
+
+// B: compare the tail with the preceding five blocks. Require at least
+// three consecutive blocks on the same side of a 6 dB change. Only extend
+// the original deadline; never start another 30-second window.
+static unsigned tailStart(Segment *s) {
+    unsigned n = s->count;
+    if (n < 8) return 0;
+    unsigned first = n > 15 ? n-15 : 5;
+    for (unsigned j=first;j+3<=n;j++) {
+        double base = 0;
+        for (unsigned k=j-5;k<j;k++) base += log(s->levels[k])/5;
+        double ratio = exp(base);
+        bool louder = true, quieter = true;
+        for (unsigned k=j;k<n;k++) {
+            louder &= s->levels[k] >= 4*ratio;
+            quieter &= s->levels[k] <= ratio/4;
+        }
+        if (louder || quieter) return j;
+    }
+    return 0;
+}
+
+static void finishBlock(AFMeter *m, Segment *s) {
+    double e = s->energy/m->length;
+    s->frames = 0;
+    s->energy = 0;
+    s->elapsed++;
+    if (e > 0 && -0.691 + 10*log10(e) > -60 && s->count < 90) {
+        s->levels[s->count] = e;
+        s->peaks[s->count++] = s->peak;
+        s->peak = 0;
+    }
+    if (s->count < 15) return;
+    if (!s->adjusted) {
+        s->adjusted = true;
+        s->db = estimate(s,0);
+        s->fixed = m->current == AF_NORMAL;
+        apply(m,s);
+    }
+    if (!s->fixed && s->elapsed >= 75) {
+        unsigned start = m->current == AF_FALLBACK ? tailStart(s) : 0;
+        if (start && s->count-start < 15 && s->count < 90) return;
+        s->fixed = true;
+        s->db = estimate(s,start);
+        apply(m,s);
+    }
+}
+
+static void change(AFMeter *m, int phase) {
+    m->current = phase;
+    if (phase == AF_HOLD) return;
+    if (phase == AF_BYPASS) { apply(m,NULL); return; }
+    Segment *s = &m->banks[phase];
+    if (phase == AF_AD && m->last != AF_AD) *s = (Segment){0};
+    if (!s->shelf.b0) {
+        s->shelf = section(m->rate,true);
+        s->highpass = section(m->rate,false);
+    }
+    m->last = phase;
+    apply(m,s);
 }
 
 void AFMeterRender(AFMeter *m, const float *l, const float *r, unsigned src,
@@ -80,39 +176,27 @@ void AFMeterRender(AFMeter *m, const float *l, const float *r, unsigned src,
     unsigned generation = atomic_load(&m->reset);
     if (generation != m->generation) {
         m->generation = generation;
-        m->frames = m->count = m->ramp = 0;
-        m->energy = m->peak = 0;
+        for (unsigned i=0;i<4;i++) m->banks[i] = (Segment){0};
+        m->current = m->last = -1;
+        m->ramp = 0;
         m->gain = m->target = 1;
-        for (unsigned c=0;c<2;c++) {
-            m->shelf.z1[c] = m->shelf.z2[c] = 0;
-            m->highpass.z1[c] = m->highpass.z2[c] = 0;
-        }
-        atomic_store(&m->published,AF_MEASURING);
+        apply(m,NULL);
     }
+    int phase = atomic_load(&m->phase);
+    if (phase != m->current) change(m,phase);
+    Segment *s = phase < AF_HOLD ? &m->banks[phase] : NULL;
     for (unsigned i=0;i<n;i++) {
         double x = l[i*src], y = r[i*src];
-        if (m->count < 15) {
-            m->peak = fmax(m->peak,fmax(fabs(x),fabs(y)));
-            double u = filter(&m->highpass,0,filter(&m->shelf,0,x));
-            double v = filter(&m->highpass,1,filter(&m->shelf,1,y));
-            m->energy += u*u + v*v;
-            if (++m->frames == m->length) {
-                double e = m->energy/m->length;
-                m->energy = 0;
-                m->frames = 0;
-                if (e > 0 && -0.691 + 10*log10(e) > -60) {
-                    unsigned j = m->count++;
-                    while (j && m->levels[j-1] > e) {
-                        m->levels[j] = m->levels[j-1];
-                        --j;
-                    }
-                    m->levels[j] = e;
-                    if (m->count == 15) lockGain(m);
-                }
-            }
-        } else if (m->ramp) {
+        if (m->ramp) {
             m->gain += m->step;
             if (!--m->ramp) m->gain = m->target;
+        }
+        if (s && !s->fixed) {
+            s->peak = fmax(s->peak,fmax(fabs(x),fabs(y)));
+            double u = filter(&s->highpass,0,filter(&s->shelf,0,x));
+            double v = filter(&s->highpass,1,filter(&s->shelf,1,y));
+            s->energy += u*u + v*v;
+            if (++s->frames == m->length) finishBlock(m,s);
         }
         a[i*dst] = (float)(x*m->gain);
         b[i*dst] = (float)(y*m->gain);

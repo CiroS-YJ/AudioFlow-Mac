@@ -6,10 +6,22 @@ import CoreAudio
 final class Measurement {
   private var pointer: OpaquePointer?
   private var rate = 0.0
+  private var mode: PlaybackPhase = .normal
+  func select(_ next: PlaybackPhase) {
+    mode = next
+    if let pointer { AFMeterPhase(pointer, next.rawValue) }
+  }
+  func withdraw() {
+    guard let pointer, mode != .normal, AFMeterDB10(pointer) != AF_MEASURING else { return }
+    select(.bypass)
+    // Let the render thread finish its existing 400 ms envelope before detaching.
+    Thread.sleep(forTimeInterval: 0.41)
+  }
   func prepare(_ rate: Double) throws -> OpaquePointer {
     if self.rate == rate, let pointer { return pointer }
     guard let next = AFMeterCreate(rate) else { throw RouteError.output }
     AFMeterRelease(pointer)
+    AFMeterPhase(next, mode.rawValue)
     pointer = next
     self.rate = rate
     return next
@@ -17,6 +29,8 @@ final class Measurement {
   func reset() { if let pointer { AFMeterReset(pointer) } }
   var status: String {
     guard let pointer else { return "等待播放" }
+    if mode == .hold { return "等待播放状态" }
+    if mode == .bypass { return "重新定位中，保留原声" }
     let value = AFMeterDB10(pointer)
     return value == AF_MEASURING ? "测量中" : String(format: "已调整 %+.1f dB", Double(value) / 10)
   }
@@ -71,6 +85,7 @@ struct Document {
   let key: String
   let window: AXUIElement
   let page: AXUIElement?
+  let web: AXUIElement?
 
   static func current(_ app: MediaApp, pid: pid_t) -> Document? {
     guard AXIsProcessTrusted() else { return nil }
@@ -98,7 +113,7 @@ struct Document {
       } else {
         result = Document(
           key: key, window: window,
-          page: local ? nil : (app == .safari ? page : (selectedTab(window) ?? page)))
+          page: local ? nil : (app == .safari ? page : (selectedTab(window) ?? page)), web: page)
       }
     }
     return result
@@ -217,6 +232,7 @@ final class Adaptive {
   private var previous: Document?
   private var host: pid_t?
   private var meter = Measurement()
+  private var locator = PlayerLocator()
   private var failure: String?
   private var safariGate = SafariGate()
 
@@ -232,10 +248,12 @@ final class Adaptive {
     failure = nil
     safariGate = SafariGate()
     owners.removeAll()
+    locator = PlayerLocator()
     meter = Measurement()
   }
-  private func idle(_ reason: String, pending: Bool = false) -> String {
+  private func idle(_ reason: String, pending: Bool = false, conflict: Bool = true) -> String {
     if !pending { safariGate = SafariGate() }
+    if active != nil && conflict { meter.withdraw() }
     release()
     return reason
   }
@@ -262,7 +280,7 @@ final class Adaptive {
       return app.map { (row, $0) }
     }
     guard candidates.count == 1 else {
-      return idle(candidates.isEmpty ? "等待播放" : "多个来源，保留原声")
+      return idle(candidates.isEmpty ? "等待播放" : "多个来源，保留原声", conflict: !candidates.isEmpty)
     }
     let (row, app) = candidates[0]
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: app.rawValue)
@@ -276,6 +294,7 @@ final class Adaptive {
       host = pid
       safariGate = SafariGate()
       previous = nil
+      locator = PlayerLocator()
       meter = Measurement()
     }
     var keepWindow = false
@@ -292,7 +311,9 @@ final class Adaptive {
         sameWindow: previous.map { CFEqual($0.window, doc.window) } ?? false)
       switch decision {
       case .keep: break
-      case .reset: meter.reset()
+      case .reset:
+        locator = PlayerLocator()
+        meter.reset()
       case .uncertain:
         return idle("等待确认发声标签，保留原声", pending: true)
       }
@@ -308,9 +329,20 @@ final class Adaptive {
         samePage: samePage)
       {
       case .keep: break
-      case .reset: meter.reset()
+      case .reset:
+        locator = PlayerLocator()
+        meter.reset()
       case .uncertain: return idle("窗口或标签已变，保留原声")
       }
+    }
+    if doc.key.hasPrefix("YT ") {
+      let phase = locator.phase(in: doc.web, now: ProcessInfo.processInfo.systemUptime)
+      let current = doc.web.flatMap(areaURL) ?? (readAX(doc.window, "AXDocument") as? String)
+      guard current.flatMap(video) == doc.key
+      else { return idle("内容切换中，保留原声") }
+      meter.select(phase)
+    } else {
+      meter.select(.normal)
     }
     if !keepWindow { previous = doc }
     do {
@@ -329,7 +361,7 @@ final class Adaptive {
       if !Output.sample([apple, cloud]).sources.contains(where: {
         $0.object == row.object && $0.pid == row.pid && $0.decision == true
       }) {
-        return idle("等待播放")
+        return idle("等待播放", conflict: false)
       }
       let message = (error as? RouteError)?.rawValue ?? "处理失败"
       failure = message + "，请重新开启"

@@ -586,3 +586,130 @@ for level in [0,1,2,33,100] {
     precondition(f.value.volume == level && f.value.state == .playing && !f.control.owned)
 }
 print("PASS: ambiguous late pause not claimed, exact volume endpoints including 0 and 1")
+
+func checkProcessing() throws {
+    let suite = "AudioFlow.Tests." + UUID().uuidString
+    let store = UserDefaults(suiteName: suite)!
+    defer { store.removePersistentDomain(forName: suite) }
+    func launch() -> Processing { Processing(defaults: UserDefaults(suiteName: suite)!) }
+    store.set([apple], forKey: "players")
+    var session = launch()
+    precondition(session.pause && session.loudness)
+    session.suspend()
+    precondition(store.persistentDomain(forName: suite)?.count == 1)
+    session.choosePause(false)
+    precondition(!launch().pause && launch().loudness)
+    store.removeObject(forKey: "autoPauseEnabled")
+    session.chooseLoudness(false)
+    precondition(launch().pause && !launch().loudness)
+
+    for pause in [false, true] {
+        for loudness in [false, true] {
+            session = launch()
+            session.choosePause(pause)
+            session.chooseLoudness(loudness)
+            let restored = launch()
+            precondition(restored.pause == pause && restored.loudness == loudness)
+            precondition(!restored.controls(apple, selected: []))
+            precondition(!restored.controls(cloud, selected: [apple]))
+            let player = Fake()
+            if restored.controls(apple, selected: [apple]) {
+                player.silence()
+                player.step(3, false); player.step(6, false); player.step(8, false)
+            }
+            precondition(player.events.isEmpty == !pause)
+            precondition(player.value.state == .playing && player.value.volume == 80)
+
+            let meter = Measurement()
+            var polls = 0
+            restored.poll {
+                polls += 1
+                let pointer = try! meter.prepare(48000)
+                let input = (0..<480).map { Float(0.5 * sin(Double($0) * .pi / 24)) }
+                var left = input, right = input
+                for _ in 0..<660 {
+                    AFMeterRender(pointer, input, input, 1, &left, &right, 1, 480)
+                }
+                precondition(AFMeterDB10(pointer) < 0 && abs(left[12]) < 0.25)
+            }
+            session.suspend()
+            session.poll { preconditionFailure("Processing during suspension") }
+            precondition(!session.controls(apple, selected: [apple]))
+            precondition(polls == (loudness ? 1 : 0))
+            precondition(launch().pause == pause && launch().loudness == loudness)
+            precondition(store.stringArray(forKey: "players") == [apple])
+            print("PASS: pause=\(pause) loudness=\(loudness) actions=\(player.events.count) polls=\(polls) \(meter.status)")
+        }
+    }
+}
+try checkProcessing()
+func locatorChecks() {
+    let nodes = Array(1...950)
+    var player = 810
+    precondition(!([0]+nodes).prefix(450).contains(player))
+    var cursor = PlayerSearch<Int>()
+    func sample() -> PlaybackPhase? {
+        cursor.poll(root:0,limit:128,inspect:{ $0 == player ? .program : nil },
+                    children:{ $0 == 0 ? nodes : [] },expired:{false})
+    }
+    for _ in 0..<6 { precondition(sample()==nil) }
+    precondition(sample() == .program && cursor.cached==810)
+    player=27
+    precondition(sample() == .program && cursor.cached==27)
+    var locator = PlayerLocator()
+    precondition(locator.missing(0) == .hold && locator.missing(1.9) == .hold)
+    precondition(locator.missing(2.1) == .bypass)
+    let flags:Set<String>=["html5-video-player","playing-mode"]
+    precondition(PlaybackPhase.classify(flags) == .program)
+    for flag in ["ad-showing","ad-interrupting"] {
+        precondition(PlaybackPhase.classify(flags.union([flag])) == .ad)
+    }
+    for flag in ["paused-mode","buffering-mode","seeking-mode","ended-mode"] {
+        precondition(PlaybackPhase.classify(flags.union([flag])) == .hold)
+    }
+    precondition(PlaybackPhase.classify([]) == .hold)
+    precondition(PlaybackPhase.classify(["playing-mode"]) == .fallback)
+    print("PASS legacy miss at 450, recovered node 810 on poll 7, replaced at 27; playback flags and outage")
+}
+locatorChecks()
+
+func checkSegmentSwitch() {
+    let suite = "AudioFlow.Segments." + UUID().uuidString
+    let defaults = UserDefaults(suiteName:suite)!
+    defer { defaults.removePersistentDomain(forName:suite) }
+    var state = Processing(defaults:defaults)
+    for enabled in [false,true,false] {
+        state.chooseLoudness(enabled)
+        var measurements = 0, searches = 0
+        let meter = Measurement()
+        var phaseHistory = [Int32]()
+        var locator = PlayerLocator()
+        for mode:PlaybackPhase in [.ad,.hold,.program,.hold,.bypass,.program,.ad,.program] {
+            state.poll {
+                searches += 1
+                meter.select(mode)
+                let p = try! meter.prepare(48000)
+                if mode == .hold || mode == .bypass {
+                    _ = locator.missing(Double(searches))
+                } else {
+                    _ = locator.found(mode,now:Double(searches))
+                }
+                let level = mode == .ad ? 0.5 : 0.1
+                let x = (0..<480).map { Float(level*sin(Double($0) * .pi / 24)) }
+                var l=x, r=x
+                for _ in 0..<650 { AFMeterRender(p,x,x,1,&l,&r,1,480) }
+                phaseHistory.append(AFMeterDB10(p))
+                measurements += 1
+            }
+        }
+        if enabled {
+            precondition(locator.recoveries == 2 && locator.lastGap == 2)
+            precondition(phaseHistory == [-130,-130,10,10,AF_MEASURING,10,-130,10])
+        } else {
+            precondition(searches==0 && measurements==0 && phaseHistory.isEmpty)
+            precondition(meter.status=="等待播放")
+        }
+        print("PASS joint enabled=\(enabled) searches=\(searches) renders=\(measurements) recovery=\(locator.recoveries) lastGap=\(locator.lastGap) gain10=\(phaseHistory)")
+    }
+}
+checkSegmentSwitch()
